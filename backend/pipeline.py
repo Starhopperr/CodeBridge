@@ -18,7 +18,7 @@ from typing import Any, Dict
 from google import genai
 from google.genai import types
 
-from config import MODEL_NAME, is_api_key_configured, require_api_key
+from config import FALLBACK_MODELS, MODEL_NAME, is_api_key_configured, require_api_key
 from transpiler import translate_code
 from prompts import build_p1_prompt, build_p2_prompt, build_p3_prompt, build_p4_prompt
 from schemas import (
@@ -57,25 +57,39 @@ def _strip_markdown_fences(text: str) -> str:
     return text
 
 
-def _call_model(client: genai.Client, system_prompt: str, user_prompt: str, step_name: str) -> str:
-    """Call the Gemini model with modern google.genai client."""
-    response = client.models.generate_content(
-        model=MODEL_NAME,
-        contents=user_prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=system_prompt,
-            temperature=0.1,
-            response_mime_type="application/json",
-        ),
-    )
-    raw_text: str = response.text if response.text else ""
-    logger.info(
-        "[%s] model=%s response_length=%d chars",
-        step_name,
-        MODEL_NAME,
-        len(raw_text),
-    )
-    return raw_text
+def _call_model(client: genai.Client, system_prompt: str, user_prompt: str, step_name: str) -> tuple[str, str]:
+    """Call the Gemini model with modern google.genai client and resilient model fallback."""
+    candidates = []
+    for m in [MODEL_NAME, *FALLBACK_MODELS]:
+        if m and m not in candidates:
+            candidates.append(m)
+
+    last_exc: Exception | None = None
+    for model_id in candidates:
+        try:
+            response = client.models.generate_content(
+                model=model_id,
+                contents=user_prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_prompt,
+                    temperature=0.1,
+                    response_mime_type="application/json",
+                ),
+            )
+            raw_text: str = response.text if response.text else ""
+            logger.info(
+                "[%s] model=%s response_length=%d chars",
+                step_name,
+                model_id,
+                len(raw_text),
+            )
+            return raw_text, model_id
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            logger.warning("[%s] model=%s failed (%s); trying next candidate.", step_name, model_id, exc)
+            continue
+
+    raise RuntimeError(f"[{step_name}] All Gemini model candidates failed. Last error: {last_exc}") from last_exc
 
 
 def _parse_json(raw: str, step_name: str) -> Dict[str, Any]:
@@ -124,6 +138,7 @@ def run_pipeline(request: TranslateRequest) -> TranslateResponse:
     source_lang = request.source_language
     target_lang = request.target_language
     user_context = request.user_context
+    active_model = MODEL_NAME
 
     # -----------------------------------------------------------------------
     # P1 — Static analysis
@@ -133,7 +148,7 @@ def run_pipeline(request: TranslateRequest) -> TranslateResponse:
 
     try:
         sys_p, usr_p = build_p1_prompt(source_lang, source_code, user_context)
-        raw_p1 = _call_model(client, sys_p, usr_p, "P1-Analysis")
+        raw_p1, active_model = _call_model(client, sys_p, usr_p, "P1-Analysis")
         p1_data = _parse_json(raw_p1, "P1-Analysis")
         p1_obj = P1Analysis.model_validate(p1_data)
         p1_json_str = json.dumps(p1_data, ensure_ascii=False)
@@ -152,7 +167,7 @@ def run_pipeline(request: TranslateRequest) -> TranslateResponse:
 
     try:
         sys_p, usr_p = build_p2_prompt(source_lang, target_lang, source_code, p1_json_str)
-        raw_p2 = _call_model(client, sys_p, usr_p, "P2-Translation")
+        raw_p2, active_model = _call_model(client, sys_p, usr_p, "P2-Translation")
         p2_data = _parse_json(raw_p2, "P2-Translation")
         p2_obj = P2Translation.model_validate(p2_data)
         translated_code = p2_obj.translated_code or ""
@@ -173,7 +188,7 @@ def run_pipeline(request: TranslateRequest) -> TranslateResponse:
         sys_p, usr_p = build_p3_prompt(
             source_lang, target_lang, source_code, p1_json_str, translated_code
         )
-        raw_p3 = _call_model(client, sys_p, usr_p, "P3-Review")
+        raw_p3, active_model = _call_model(client, sys_p, usr_p, "P3-Review")
         p3_data = _parse_json(raw_p3, "P3-Review")
         p3_obj = P3Review.model_validate(p3_data)
         p3_json_str = json.dumps(p3_data, ensure_ascii=False)
@@ -197,7 +212,7 @@ def run_pipeline(request: TranslateRequest) -> TranslateResponse:
             p1_json_str,
             p3_json_str,
         )
-        raw_p4 = _call_model(client, sys_p, usr_p, "P4-Tests")
+        raw_p4, active_model = _call_model(client, sys_p, usr_p, "P4-Tests")
         p4_data = _parse_json(raw_p4, "P4-Tests")
         p4_obj = P4Tests.model_validate(p4_data)
         logger.info("[P4-Tests] parsed OK")
@@ -212,7 +227,7 @@ def run_pipeline(request: TranslateRequest) -> TranslateResponse:
         return _generate_fallback_response(request)
 
     metadata: Dict[str, Any] = {
-        "model_id": MODEL_NAME,
+        "model_id": active_model,
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "source_language": source_lang,
         "target_language": target_lang,

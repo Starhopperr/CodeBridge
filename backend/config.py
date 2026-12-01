@@ -22,7 +22,13 @@ if not env_loaded:
     load_dotenv()
 
 GOOGLE_API_KEY: str = os.getenv("GOOGLE_API_KEY", "")
-MODEL_NAME: str = os.getenv("MODEL_NAME", "gemini-1.5-flash")
+MODEL_NAME: str = os.getenv("MODEL_NAME", "gemini-3.5-flash-lite")
+FALLBACK_MODELS: list[str] = [
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.6-flash",
+]
 
 
 def is_api_key_configured() -> bool:
